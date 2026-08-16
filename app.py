@@ -5,8 +5,9 @@ serves the public dashboard (GET /) and history API (GET /api/history).
 """
 import os
 import threading
+import time
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, Response
 
 app = Flask(__name__)
 
@@ -16,6 +17,10 @@ API_KEY = os.environ.get("API_KEY", "cambia-esta-clave")
 # In-memory history: list of {"t": epoch, "temp":.., "humidity":.., "pressure":..}
 history = []
 history_lock = threading.Lock()
+
+# Latest photo (JPEG bytes + timestamp)
+photo = {"bytes": None, "time": None}
+photo_lock = threading.Lock()
 
 
 @app.route("/")
@@ -58,9 +63,47 @@ def api_sync():
     return jsonify({"ok": True, "points": len(clean)})
 
 
+@app.route("/api/photo", methods=["POST"])
+def api_photo():
+    key = request.headers.get("X-API-Key", "")
+    if key != API_KEY:
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    data = request.get_data()
+    if not data:
+        return jsonify({"ok": False, "error": "empty body"}), 400
+    with photo_lock:
+        photo["bytes"] = data
+        photo["time"] = int(time.time())
+    return jsonify({"ok": True, "bytes": len(data)})
+
+
+@app.route("/photo")
+def serve_photo():
+    with photo_lock:
+        data = photo["bytes"]
+    if data is None:
+        return Response(
+            b"<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'>"
+            b"<rect width='100%' height='100%' fill='#1e293b'/>"
+            b"<text x='50%' y='50%' fill='#64748b' font-family='sans-serif' font-size='28' "
+            b"text-anchor='middle' dominant-baseline='middle'>Sin foto aun - esperando la proxima captura</text>"
+            b"</svg>",
+            mimetype="image/svg+xml",
+        )
+    return Response(data, mimetype="image/jpeg")
+
+
+@app.route("/api/photo/status")
+def photo_status():
+    with photo_lock:
+        return jsonify({"time": photo["time"], "bytes": len(photo["bytes"]) if photo["bytes"] else 0})
+
+
 @app.route("/healthz")
 def healthz():
-    return jsonify({"ok": True, "points": len(history)})
+    with photo_lock:
+        has_photo = photo["bytes"] is not None
+    return jsonify({"ok": True, "points": len(history), "photo": has_photo})
 
 
 HTML = """<!DOCTYPE html>
@@ -78,17 +121,26 @@ HTML = """<!DOCTYPE html>
   h1 { font-size:1.4rem; margin-bottom:1rem; color:#94a3b8; font-weight:500; letter-spacing:.05em; text-align:center; }
   .badge { text-align:center; color:#475569; font-size:.8rem; margin-bottom:2rem; }
   .section-title { font-size:1rem; color:#64748b; margin:2.5rem 0 1rem; text-transform:uppercase; letter-spacing:.1em; }
+  .top-grid { display:flex; gap:1.5rem; align-items:stretch; flex-wrap:wrap; justify-content:center; }
+  .top-grid .left { display:flex; flex-direction:column; gap:1rem; flex:1 1 320px; max-width:560px; }
   .cards { display:flex; gap:1.5rem; flex-wrap:wrap; justify-content:center; }
   .card { background:#1e293b; border-radius:1rem; padding:1.5rem 2rem; text-align:center;
-          min-width:150px; box-shadow:0 4px 20px rgba(0,0,0,.4); }
+          min-width:150px; box-shadow:0 4px 20px rgba(0,0,0,.4); flex:1 1 150px; }
   .card .label { font-size:.8rem; color:#94a3b8; text-transform:uppercase; letter-spacing:.1em; }
   .card .value { font-size:2.4rem; font-weight:700; margin-top:.5rem; }
   .card .unit { font-size:1rem; color:#94a3b8; font-weight:400; }
   #temp { color:#38bdf8; }
   #humidity { color:#34d399; }
   #pressure { color:#fbbf24; }
-  .time { margin-top:2rem; color:#64748b; font-size:.9rem; text-align:center; }
+  .time { margin-top:1rem; color:#64748b; font-size:.9rem; text-align:center; }
   .error { margin-top:1rem; color:#f87171; display:none; text-align:center; }
+  .camera-card { background:#1e293b; border-radius:1rem; padding:1rem; box-shadow:0 4px 20px rgba(0,0,0,.4);
+                 flex:1 1 320px; min-width:280px; display:flex; flex-direction:column; }
+  .camera-card .label { font-size:.8rem; color:#94a3b8; text-transform:uppercase; letter-spacing:.1em;
+                        margin-bottom:.75rem; text-align:center; }
+  .camera-card img { width:100%; border-radius:.5rem; display:block; }
+  .camera-card .cap { color:#475569; font-size:.75rem; margin-top:.5rem; text-align:center; }
+  .camera-card .cap span { color:#94a3b8; }
   .chart-card { background:#1e293b; border-radius:1rem; padding:1.25rem 1.5rem 1rem;
                 margin-bottom:1.25rem; box-shadow:0 4px 20px rgba(0,0,0,.4); }
   .chart-head { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:.5rem; }
@@ -104,22 +156,31 @@ HTML = """<!DOCTYPE html>
   <div class="badge">Datos enviados desde la Raspberry Pi cada minuto</div>
 
   <div class="section-title">Estado actual</div>
-  <div class="cards">
-    <div class="card">
-      <div class="label">Temperatura</div>
-      <div class="value"><span id="temp">--</span> <span class="unit">°C</span></div>
+  <div class="top-grid">
+    <div class="left">
+      <div class="cards">
+        <div class="card">
+          <div class="label">Temperatura</div>
+          <div class="value"><span id="temp">--</span> <span class="unit">°C</span></div>
+        </div>
+        <div class="card">
+          <div class="label">Humedad</div>
+          <div class="value"><span id="humidity">--</span> <span class="unit">%</span></div>
+        </div>
+        <div class="card">
+          <div class="label">Presión</div>
+          <div class="value"><span id="pressure">--</span> <span class="unit">hPa</span></div>
+        </div>
+      </div>
+      <div class="time">Última lectura: <span id="time">--</span></div>
+      <div class="error" id="error"></div>
     </div>
-    <div class="card">
-      <div class="label">Humedad</div>
-      <div class="value"><span id="humidity">--</span> <span class="unit">%</span></div>
-    </div>
-    <div class="card">
-      <div class="label">Presión</div>
-      <div class="value"><span id="pressure">--</span> <span class="unit">hPa</span></div>
+    <div class="camera-card">
+      <div class="label">📷 Vista del ambiente</div>
+      <img id="cam-img" src="/photo" alt="Vista del ambiente">
+      <div class="cap">Foto actualizada cada 10 min · <span id="cam-time">--</span></div>
     </div>
   </div>
-  <div class="time">Última lectura: <span id="time">--</span></div>
-  <div class="error" id="error"></div>
 
   <div class="section-title">Histórico (últimas 24h)</div>
 
@@ -223,7 +284,21 @@ window.addEventListener('DOMContentLoaded', () => {
   charts.pres = makeChart('chart-pres', '#fbbf24');
   loadHistory();
   setInterval(loadHistory, 30000);
+  refreshCamera();
+  setInterval(refreshCamera, 60000);
 });
+
+async function refreshCamera() {
+  try {
+    const r = await fetch('/api/photo/status');
+    const d = await r.json();
+    if (d.time) {
+      document.getElementById('cam-time').textContent = fmtH(d.time);
+      // cache-bust so the browser re-fetches the new photo
+      document.getElementById('cam-img').src = '/photo?t=' + d.time;
+    }
+  } catch(e) {}
+}
 </script>
 </body>
 </html>"""
