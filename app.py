@@ -113,6 +113,7 @@ HTML = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sense HAT Dashboard</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
 <style>
   * { margin:0; padding:0; box-sizing:border-box; }
   body { font-family:'Segoe UI',system-ui,sans-serif; background:#0f172a; color:#e2e8f0;
@@ -190,7 +191,7 @@ HTML = """<!DOCTYPE html>
       <div class="now" style="color:#38bdf8"><span id="temp-now">--</span> °C</div>
     </div>
     <div class="chart-wrap"><canvas id="chart-temp"></canvas></div>
-    <div class="chart-note">Registro cada 1 minuto</div>
+    <div class="chart-note">Cada 1 min · huecos = sin medición (apagón/desconexión)</div>
   </div>
 
   <div class="chart-card">
@@ -199,7 +200,7 @@ HTML = """<!DOCTYPE html>
       <div class="now" style="color:#34d399"><span id="hum-now">--</span> %</div>
     </div>
     <div class="chart-wrap"><canvas id="chart-hum"></canvas></div>
-    <div class="chart-note">Registro cada 1 minuto</div>
+    <div class="chart-note">Cada 1 min · huecos = sin medición (apagón/desconexión)</div>
   </div>
 
   <div class="chart-card">
@@ -208,12 +209,17 @@ HTML = """<!DOCTYPE html>
       <div class="now" style="color:#fbbf24"><span id="pres-now">--</span> hPa</div>
     </div>
     <div class="chart-wrap"><canvas id="chart-pres"></canvas></div>
-    <div class="chart-note">Registro cada 1 minuto</div>
+    <div class="chart-note">Cada 1 min · huecos = sin medición (apagón/desconexión)</div>
   </div>
 </div>
 
 <script>
 let charts = {};
+
+function isGap(ctx) {
+  if (!ctx.p0 || !ctx.p1 || !ctx.p0.parsed || !ctx.p1.parsed) return false;
+  return (ctx.p1.parsed.x - ctx.p0.parsed.x) > 5 * 60 * 1000;
+}
 
 function makeChart(id, color) {
   const ctx = document.getElementById(id).getContext('2d');
@@ -226,14 +232,27 @@ function makeChart(id, color) {
       fill: true,
       borderWidth: 2,
       pointRadius: 0,
-      tension: 0.3
+      tension: 0.3,
+      segment: {
+        borderColor: ctx => isGap(ctx) ? 'rgba(148,163,184,0.35)' : undefined,
+        borderDash: ctx => isGap(ctx) ? [6, 4] : undefined
+      }
     }]},
     options: {
       responsive: true,
       maintainAspectRatio: false,
       plugins: { legend: { display: false } },
       scales: {
-        x: { ticks: { color: '#64748b', maxTicksLimit: 8, maxRotation: 0 }, grid: { color: '#334155' } },
+        x: {
+          type: 'time',
+          time: {
+            unit: 'hour',
+            tooltipFormat: 'dd/MM HH:mm',
+            displayFormats: { hour: 'dd/MM HH:mm' }
+          },
+          ticks: { color: '#64748b', maxTicksLimit: 8, maxRotation: 0 },
+          grid: { color: '#334155' }
+        },
         y: { ticks: { color: '#64748b' }, grid: { color: '#334155' } }
       }
     }
@@ -242,22 +261,20 @@ function makeChart(id, color) {
 
 function fmtH(epoch) {
   const d = new Date(epoch * 1000);
-  return d.getHours().toString().padStart(2,'0') + ':' + d.getMinutes().toString().padStart(2,'0');
+  const dd = d.getDate().toString().padStart(2,'0');
+  const mm = (d.getMonth()+1).toString().padStart(2,'0');
+  return dd + '/' + mm + ' ' + d.getHours().toString().padStart(2,'0') + ':' + d.getMinutes().toString().padStart(2,'0');
 }
 
 async function loadHistory() {
   try {
     const r = await fetch('/api/history');
     const data = await r.json();
-    const labels = data.map(p => fmtH(p.t));
-    charts.temp.data.labels = labels;
-    charts.temp.data.datasets[0].data = data.map(p => p.temp);
+    charts.temp.data.datasets[0].data = data.map(p => ({ x: p.t * 1000, y: p.temp }));
     charts.temp.update();
-    charts.hum.data.labels = labels;
-    charts.hum.data.datasets[0].data = data.map(p => p.humidity);
+    charts.hum.data.datasets[0].data = data.map(p => ({ x: p.t * 1000, y: p.humidity }));
     charts.hum.update();
-    charts.pres.data.labels = labels;
-    charts.pres.data.datasets[0].data = data.map(p => p.pressure);
+    charts.pres.data.datasets[0].data = data.map(p => ({ x: p.t * 1000, y: p.pressure }));
     charts.pres.update();
     if (data.length) {
       const last = data[data.length - 1];
